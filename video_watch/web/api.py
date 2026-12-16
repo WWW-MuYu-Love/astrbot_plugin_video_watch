@@ -38,7 +38,7 @@ API_PREFIX = f"/{PLUGIN_NAME}"
 
 QR_SESSION_TTL_S = 180.0
 MAX_QR_SESSIONS = 16
-DOUYIN_QR_START_TIMEOUT_S = 45.0
+DOUYIN_QR_START_TIMEOUT_S = 90.0
 
 _SCHEMA_PATH = Path(__file__).resolve().parent.parent.parent / "_conf_schema.json"
 
@@ -2461,7 +2461,7 @@ class VideoWatchWebAPI:
                         exc,
                     )
             return _err(
-                "获取抖音登录二维码超时（已等待 45 秒），可能因网络缓慢或浏览器初始化受阻。请点击重试，或展开下方「应急导入」粘贴登录凭证。",
+                "获取抖音登录二维码超时（已等待 90 秒），可能因网络缓慢或浏览器初始化受阻。请点击重试，或展开下方「应急导入」粘贴登录凭证。",
                 code="douyin_qr_timeout",
             )
         except Exception as exc:

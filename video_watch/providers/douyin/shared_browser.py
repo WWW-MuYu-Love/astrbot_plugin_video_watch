@@ -452,6 +452,8 @@ def detect_browser_executables(
             raw_paths.extend(
                 ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium"]
             )
+            # 数据卷持久化 Chromium（架构自适应，容器重建不丢）
+            raw_paths.extend(_data_volume_chromium_paths())
 
     found_paths: list[str] = []
     seen: set[str] = set()
@@ -469,6 +471,69 @@ def detect_browser_executables(
         except OSError:
             continue
     return found_paths
+
+
+def _arch_tag() -> str:
+    """Normalize machine arch for data-volume tool dirs (x86_64 / aarch64)."""
+    import platform as _platform
+
+    m = (_platform.machine() or "").strip().lower()
+    if m in ("amd64", "x64"):
+        return "x86_64"
+    if m in ("arm64",):
+        return "aarch64"
+    return m or "unknown"
+
+
+def _data_volume_dirs() -> list[Path]:
+    """Candidate AstrBot data dirs (plugin is data/plugins/<name>/video_watch/...)."""
+    dirs: list[Path] = []
+    try:
+        here = Path(__file__).resolve()
+        for parent in here.parents:
+            if parent.name == "plugins":
+                dirs.append(parent.parent)
+                break
+    except Exception:
+        pass
+    for cand in (Path("/AstrBot/data"),):
+        if cand not in dirs:
+            dirs.append(cand)
+    return dirs
+
+
+def _data_volume_chromium_paths() -> list[str]:
+    """Chromium executables installed into the persistent data volume, arch-matched.
+
+    Layout: <data>/tools/ms-playwright-<arch>/chromium-<rev>/chrome-linux64/chrome
+    (also chrome-linux/chrome and headless-shell variants). PLAYWRIGHT_BROWSERS_PATH
+    is honoured first when set. Returns [] on any platform without such install,
+    so old detection logic is unchanged there.
+    """
+    roots: list[Path] = []
+    env_root = str(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if env_root:
+        roots.append(Path(env_root))
+    arch = _arch_tag()
+    for data_dir in _data_volume_dirs():
+        roots.append(data_dir / "tools" / f"ms-playwright-{arch}")
+    found: list[str] = []
+    for root in roots:
+        try:
+            if not root.is_dir():
+                continue
+            for pattern in (
+                "chromium-*/chrome-linux64/chrome",
+                "chromium-*/chrome-linux/chrome",
+                "chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell",
+                "chromium_headless_shell-*/chrome-linux/headless_shell",
+            ):
+                for exe in sorted(root.glob(pattern), reverse=True):
+                    if exe.is_file() and os.access(exe, os.X_OK):
+                        found.append(str(exe))
+        except Exception:
+            continue
+    return found
 
 
 def build_browser_launch_candidates(
@@ -563,6 +628,12 @@ def build_browser_launch_candidates(
             continue
         seen_keys.add(key)
         deduped.append(cand)
+    # Linux/container: prefer an already-detected bundled Chromium exe over
+    # Edge/Chrome channels that are not installed there (wasted attempts).
+    if plat.startswith("linux"):
+        exe_first=[c for c in deduped if c.label=="chromium-exe" and c.executable_path]
+        if exe_first:
+            deduped=exe_first+[c for c in deduped if c not in exe_first]
     return deduped
 
 
@@ -749,8 +820,8 @@ async def launch_persistent_browser_context(
     platform_name: str | None = None,
     env: Mapping[str, str] | None = None,
     candidates: list[BrowserLaunchCandidate] | None = None,
-    launch_timeout_ms: int = 12_000,
-    total_timeout_s: float = 24.0,
+    launch_timeout_ms: int = 30_000,
+    total_timeout_s: float = 60.0,
     proxy: Mapping[str, Any] | None = None,
     start_minimized: bool = False,
 ) -> tuple[Any, str, bool]:
@@ -832,6 +903,25 @@ async def launch_persistent_browser_context(
                 kwargs["proxy"] = dict(proxy)
             elif "--no-proxy-server" in args:
                 kwargs["env"] = _build_direct_browser_env(env)
+            # 数据卷持久化依赖库（容器重建后系统库不在时靠 LD_LIBRARY_PATH）
+            try:
+                _libs = [
+                    str(_d / "tools" / f"chromium-libs-{_arch_tag()}")
+                    for _d in _data_volume_dirs()
+                    if (_d / "tools" / f"chromium-libs-{_arch_tag()}").is_dir()
+                ]
+                if _libs:
+                    _env = dict(
+                        kwargs.get("env")
+                        or (dict(env) if env is not None else dict(os.environ))
+                    )
+                    _old_ld = str(_env.get("LD_LIBRARY_PATH") or "")
+                    _env["LD_LIBRARY_PATH"] = ":".join(
+                        _libs + ([_old_ld] if _old_ld else [])
+                    )
+                    kwargs["env"] = _env
+            except Exception:
+                pass
 
             try:
                 coro = _call_launch_persistent_context(
@@ -1222,6 +1312,19 @@ async def _try_click_first_visible(
 
 
 def _import_patchright_async() -> Callable[[], Any]:
+    # 数据卷持久化：patchright 包放 data/pylibs-<arch>、浏览器放
+    # data/tools/ms-playwright-<arch>，容器重建后仍可导入/启动。
+    try:
+        _arch = _arch_tag()
+        for _data_dir in _data_volume_dirs():
+            _pylibs = _data_dir / f"pylibs-{_arch}"
+            if _pylibs.is_dir() and str(_pylibs) not in sys.path:
+                sys.path.append(str(_pylibs))
+            _browsers = _data_dir / "tools" / f"ms-playwright-{_arch}"
+            if _browsers.is_dir() and not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(_browsers)
+    except Exception:
+        pass
     try:
         from patchright.async_api import async_playwright  # type: ignore[import-not-found]
 
@@ -1673,8 +1776,8 @@ class SharedBrowserManager:
         self.active_browser_channel: str = ""
         self._effective_headless: bool | None = None
         self._window_minimized: bool = False
-        self._qr_lock_timeout_s: float = 10.0
-        self._qr_capture_budget_s: float = 18.0
+        self._qr_lock_timeout_s: float = 20.0
+        self._qr_capture_budget_s: float = 35.0
         self._qr_poll_interval_s: float = 0.5
         self._qr_login_trigger_delay_s: float = 1.5
         self._qr_chat_fallback_delay_s: float = 6.0
