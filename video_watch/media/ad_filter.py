@@ -757,11 +757,26 @@ async def filter_sponsored_segments_async(
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        err_txt = str(exc)
+        err_txt = re.sub(
+            r"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?)([^\s,;'\"\]\)]+)", r"\1***", err_txt
+        )
+        err_txt = re.sub(
+            r"(?i)((?:x-goog-api-key|api[-_]?key|access[-_]?token|token)\s*[:=]\s*)([^\s&,;'\"\]\)]+)",
+            r"\1***",
+            err_txt,
+        )
+        err_txt = re.sub(
+            r"(?i)([?&](?:key|api_key|api-key|access_token|token)=)([^&\s'\"\]\)]+)",
+            r"\1***",
+            err_txt,
+        )
+        err_txt = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}", "Bearer ***", err_txt)
         logger.debug(
             "Decision (%s) ad_filter batch failed; falling back to regex filter: %s: %s",
             source_tag,
             type(exc).__name__,
-            exc,
+            err_txt[:200],
         )
         batch_res = None
 

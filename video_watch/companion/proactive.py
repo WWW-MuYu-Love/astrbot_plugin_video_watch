@@ -15,7 +15,7 @@ import random
 import re
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -31,6 +31,7 @@ from ..media.embedding import (
     build_digest_embedding_text,
     embed_text_fail_open,
 )
+from ..media.understand import format_exc_brief
 from ..models import (
     UNLIMITED_CAP,
     BrowseCandidate,
@@ -4281,8 +4282,13 @@ class ProactiveBrowseOrchestrator:
                                 ),
                                 failed=1,
                             )
+                    except asyncio.CancelledError:
+                        raise
                     except Exception as exc:
-                        logger.warning("Douyin card_only link fallback failed: %s", exc)
+                        logger.warning(
+                            "Douyin card_only link fallback failed: %s",
+                            format_exc_brief(exc),
+                        )
                         _tally(
                             ShareTargetOutcome(
                                 target_redacted=redact_identifier(friend_name) or "douyin_friend",
@@ -4315,8 +4321,10 @@ class ProactiveBrowseOrchestrator:
                 )
                 dy_outcomes = list(dy_msg_out.outcomes or [])
                 if dy_outcomes:
-                    for item in dy_outcomes:
-                        item.channel = f"douyin:{item.channel}"
+                    dy_outcomes = [
+                        replace(item, channel=f"douyin:{item.channel}")
+                        for item in dy_outcomes
+                    ]
                 else:
                     dy_outcomes = [
                         ShareTargetOutcome(
@@ -5012,21 +5020,39 @@ class ProactiveBrowseOrchestrator:
             # Late post-delivery attachment failure -> silently send clean URL ONLY to confirmed targets!
             if not attachment_ok and canonical_url and target_qq_umos:
                 for umo in target_qq_umos:
-                    fb_ok = await send_qq_plain_link_fallback(
-                        self.bridge.context,
-                        target_umo=umo,
-                        url=canonical_url,
-                    )
+                    try:
+                        fb_ok = await send_qq_plain_link_fallback(
+                            self.bridge.context,
+                            target_umo=umo,
+                            url=canonical_url,
+                        )
+                        fb_reason = (
+                            "post_delivery_url_fallback"
+                            if fb_ok
+                            else "url_fallback_failed"
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Bilibili %s QQ clean link fallback raised: %s",
+                            digest_mid,
+                            format_exc_brief(exc),
+                        )
+                        fb_ok = False
+                        fb_reason = f"url_fallback_failed:{type(exc).__name__}"
                     outcomes.append(
                         ShareTargetOutcome(
                             target_redacted=redact_identifier(umo),
                             channel="qq_clean_link_fallback",
                             accepted=fb_ok,
-                            reason="post_delivery_url_fallback" if fb_ok else "url_fallback_failed",
+                            reason=fb_reason,
                         )
                     )
                     if fb_ok:
                         delivered_total += 1
+                    else:
+                        failed_total += 1
 
             return ShareOutcome(
                 accepted=True,
@@ -5231,21 +5257,39 @@ class ProactiveBrowseOrchestrator:
 
             if not media_out.accepted and canonical_url and target_qq_umos:
                 for umo in target_qq_umos:
-                    fb_ok = await send_qq_plain_link_fallback(
-                        self.bridge.context,
-                        target_umo=umo,
-                        url=canonical_url,
-                    )
+                    try:
+                        fb_ok = await send_qq_plain_link_fallback(
+                            self.bridge.context,
+                            target_umo=umo,
+                            url=canonical_url,
+                        )
+                        fb_reason = (
+                            "post_delivery_url_fallback"
+                            if fb_ok
+                            else "url_fallback_failed"
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Douyin %s QQ clean link fallback raised: %s",
+                            digest_mid,
+                            format_exc_brief(exc),
+                        )
+                        fb_ok = False
+                        fb_reason = f"url_fallback_failed:{type(exc).__name__}"
                     outcomes.append(
                         ShareTargetOutcome(
                             target_redacted=redact_identifier(umo),
                             channel="qq_clean_link_fallback",
                             accepted=fb_ok,
-                            reason="post_delivery_url_fallback" if fb_ok else "url_fallback_failed",
+                            reason=fb_reason,
                         )
                     )
                     if fb_ok:
                         delivered_total += 1
+                    else:
+                        failed_total += 1
 
             return ShareOutcome(
                 accepted=True,

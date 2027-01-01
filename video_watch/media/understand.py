@@ -730,10 +730,35 @@ def is_transient_provider_error(err: Any) -> bool:
     return any(marker in text for marker in _TRANSIENT_PROVIDER_ERROR_MARKERS)
 
 
+def _redact_secret_text(text: str) -> str:
+    """Mask API keys / Bearer tokens / key query params in log-safe exception text."""
+    cleaned = str(text or "")
+    if not cleaned:
+        return ""
+    cleaned = re.sub(
+        r"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?)([^\s,;'\"\]\)]+)",
+        r"\1***",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"(?i)((?:x-goog-api-key|api[-_]?key|access[-_]?token|token)\s*[:=]\s*)([^\s&,;'\"\]\)]+)",
+        r"\1***",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"(?i)([?&](?:key|api_key|api-key|access_token|token)=)([^&\s'\"\]\)]+)",
+        r"\1***",
+        cleaned,
+    )
+    cleaned = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}", "Bearer ***", cleaned)
+    cleaned = re.sub(r"\bAIza[0-9A-Za-z_-]{16,}\b", "***", cleaned)
+    return cleaned
+
+
 def format_exc_brief(exc: BaseException) -> str:
-    """Format an exception with non-empty type name fallback (avoids blank `TimeoutError` logs)."""
+    """Format an exception with non-empty type name fallback and secret redaction."""
     cls_name = type(exc).__name__
-    text = str(exc).strip()
+    text = _redact_secret_text(str(exc).strip())
     if not text:
         return cls_name
     if text.lower().startswith(cls_name.lower()):
@@ -1158,6 +1183,39 @@ def gemini_provider_supports_files_api(provider: Any) -> bool:
     return callable(getattr(files_api, "upload", None))
 
 
+def _validate_provider_endpoint_url(provider: Any) -> None:
+    """Validate provider endpoint URL scheme/host and reject embedded credentials (anti-SSRF/leak)."""
+    if provider is None:
+        return
+    raw = ""
+    cfg = _provider_config_mapping(provider)
+    for key in ("api_base", "base_url", "endpoint", "url"):
+        val = cfg.get(key)
+        if isinstance(val, str) and val.strip():
+            raw = val.strip()
+            break
+    if not raw:
+        client = getattr(provider, "client", None)
+        base_url = getattr(client, "base_url", None)
+        if base_url is not None:
+            raw = str(base_url).strip()
+    if not raw:
+        return
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("Provider endpoint URL contains control characters")
+    try:
+        parsed = urlsplit(raw)
+    except ValueError as exc:
+        raise ValueError("Provider endpoint URL is malformed") from exc
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Provider endpoint scheme unsupported: {scheme!r}")
+    if not parsed.hostname:
+        raise ValueError("Provider endpoint missing hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Provider endpoint must not embed username/password credentials")
+
+
 def _get_provider_endpoint(provider: Any) -> str:
     """Extract normalized `scheme://host[:port]/path` endpoint identifier for LRU caching."""
     if provider is None:
@@ -1180,12 +1238,27 @@ def _get_provider_endpoint(provider: Any) -> str:
         parsed = urlsplit(raw)
         if parsed.scheme and parsed.hostname:
             host = parsed.hostname.lower()
-            port = f":{parsed.port}" if parsed.port else ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = ""
+            try:
+                if parsed.port is not None:
+                    port = f":{parsed.port}"
+            except ValueError:
+                port = ""
             path = (parsed.path or "").rstrip("/")
             return f"{parsed.scheme.lower()}://{host}{port}{path}"
     except Exception:
         pass
-    return raw.rstrip("/").lower()
+    no_frag = raw.split("#", 1)[0].split("?", 1)[0]
+    if "://" in no_frag:
+        scheme_part, rest = no_frag.split("://", 1)
+        if "@" in rest:
+            rest = rest.split("@", 1)[1]
+        no_frag = f"{scheme_part}://{rest}"
+    elif "@" in no_frag:
+        no_frag = no_frag.split("@", 1)[1]
+    return no_frag.rstrip("/").lower()
 
 
 def _provider_has_chat_completions(provider: Any) -> bool:
@@ -3061,8 +3134,9 @@ def parse_digest_response(
         visual_observed = _safe_optional_bool(parsed_obj.get("visual_observed"))
         sponsored_ratio = _safe_optional_ratio(parsed_obj.get("sponsored_ratio"))
         raw_sponsored = parsed_obj.get("is_sponsored")
-        if raw_sponsored is not None:
-            is_sponsored = _safe_bool(raw_sponsored, False)
+        parsed_sponsored = _safe_optional_bool(raw_sponsored)
+        if parsed_sponsored is not None:
+            is_sponsored = parsed_sponsored
         elif sponsored_ratio is not None and sponsored_ratio >= 0.15:
             is_sponsored = True
         visual = _as_clean_list(parsed_obj.get("visual_highlights"))
@@ -3486,14 +3560,19 @@ class VideoUnderstandingEngine:
         endpoint: str = "",
         protocol: str = "chat",
     ) -> tuple[str, ...] | None:
-        scope = str(endpoint or provider_id or "").strip().lower()
+        pid = str(provider_id or "").strip().lower()
+        ep = str(endpoint or "").strip().lower()
         model = str(model_name or "").strip().lower()
+        scope = ep or pid
         if not scope and not model:
             return None
         proto = str(protocol or "chat").strip().lower() or "chat"
+        # Always isolate by both provider_id and endpoint so two providers sharing the
+        # same gateway/model name never share negotiated wire state.
+        base = (pid, ep, model) if (pid or ep) else (scope, model)
         if proto != "chat":
-            return (scope, model, proto)
-        return (scope, model)
+            return (*base, proto)
+        return base
 
     def _get_cached_openai_video_wire(
         self,
@@ -3956,17 +4035,23 @@ class VideoUnderstandingEngine:
             raise AttributeError("Gemini provider does not expose files.upload")
 
         started = self._clock()
-        deadline = started + max(1.0, float(timeout_s))
+        eff_timeout = float(timeout_s)
+        if eff_timeout <= 0.05:
+            raise asyncio.TimeoutError("Gemini Files API upload timeout budget exhausted")
+        deadline = started + max(0.05, eff_timeout)
+        _validate_provider_endpoint_url(provider)
 
         async def _invoke_files_op(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-            rem = max(0.5, deadline - self._clock())
+            rem = deadline - self._clock()
+            if rem <= 0.05:
+                raise asyncio.TimeoutError("Gemini Files API operation timeout budget exhausted")
             if inspect.iscoroutinefunction(fn):
                 return await asyncio.wait_for(fn(*args, **kwargs), timeout=rem)
             res = await asyncio.wait_for(
                 asyncio.to_thread(fn, *args, **kwargs), timeout=rem
             )
             if inspect.isawaitable(res):
-                rem2 = max(0.5, deadline - self._clock())
+                rem2 = max(0.05, deadline - self._clock())
                 return await asyncio.wait_for(res, timeout=rem2)
             return res
 
@@ -4015,8 +4100,12 @@ class VideoUnderstandingEngine:
             except BaseException:
                 try:
                     await self._delete_gemini_file_safe(files_api, file_name)
-                except BaseException:
-                    pass
+                except Exception as cleanup_exc:
+                    logger.debug(
+                        "Gemini Files API poll cleanup failed for %s: %s",
+                        file_name,
+                        format_exc_brief(cleanup_exc),
+                    )
                 raise
 
         return uploaded, files_api
@@ -4134,6 +4223,9 @@ class VideoUnderstandingEngine:
             if timeout_override_s is not None
             else float(self.config.llm_timeout_s)
         )
+        if eff_timeout <= 0.05:
+            raise asyncio.TimeoutError("Gemini native video timeout budget exhausted before request")
+        _validate_provider_endpoint_url(provider)
         started_clock = self._clock()
         raw_size = len(mp4_bytes)
         if raw_size <= 0 and video_path is not None and video_path.is_file():
@@ -4277,8 +4369,12 @@ class VideoUnderstandingEngine:
                 if fname:
                     try:
                         await self._delete_gemini_file_safe(files_api, fname)
-                    except BaseException:
-                        pass
+                    except Exception as cleanup_exc:
+                        logger.debug(
+                            "Gemini Files API final cleanup failed for %s: %s",
+                            fname,
+                            format_exc_brief(cleanup_exc),
+                        )
         latency_ms = int((time.perf_counter() - t0) * 1000)
         text, finish_reason, tokens = _extract_gemini_result_text(result)
         if not text:
@@ -4355,6 +4451,9 @@ class VideoUnderstandingEngine:
             if timeout_override_s is not None
             else float(self.config.llm_timeout_s)
         )
+        if eff_timeout <= 0.05:
+            raise asyncio.TimeoutError("OpenAI-compat video timeout budget exhausted before request")
+        _validate_provider_endpoint_url(provider)
         protocol = "responses" if _provider_prefers_responses_api(provider) else "chat"
         endpoint = _get_provider_endpoint(provider)
         base_meta = dict(usage_meta or {})
@@ -4810,6 +4909,7 @@ class VideoUnderstandingEngine:
         gen_fn = getattr(models_api, "generate_content", None)
         if not callable(gen_fn):
             raise AttributeError("Gemini provider does not expose generate_content")
+        _validate_provider_endpoint_url(provider)
 
         parts: list[Any] = [types.Part.from_text(text=prompt)]
         for raw_p in image_paths:
@@ -7075,6 +7175,13 @@ class VideoUnderstandingEngine:
                 gemini_inline_attempted = True
             return inline_path, mp4_bytes
 
+        if watch_deadline is not None and (float(watch_deadline) - self._clock()) <= 0.0:
+            logger.info(
+                "Tier 1 skipped for %s: watch deadline already exhausted before compression.",
+                media.media_key,
+            )
+            return None
+
         if deferred_inline_compress:
             # Primary Gemini route supports Files API and source is 15..100 MiB:
             # avoid lossy re-encode to 9.5 MB and avoid loading 100 MiB into Python RAM.
@@ -7279,6 +7386,13 @@ class VideoUnderstandingEngine:
         for idx, (pid, prov, mode_name) in enumerate(routes):
             elapsed = 0.0 if idx == 0 else max(0.0, self._clock() - tier1_started)
             remaining = total_budget_s - elapsed
+            if idx == 0 and remaining <= 0.05:
+                logger.info(
+                    "Tier 1 cascade budget exhausted before hop 0 (%.1fs elapsed / %.1fs budget); skipping compression/upload and cascading to Tier 2/3.",
+                    elapsed,
+                    total_budget_s,
+                )
+                break
             if idx > 0 and remaining < min_fallback_s:
                 logger.info(
                     "Tier 1 cascade budget exhausted (%.1fs/%.1fs); skipping remaining %d route(s) and cascading to Tier 2/3.",

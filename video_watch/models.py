@@ -634,8 +634,10 @@ class VideoDigest:
             self.digest_checked_at = _safe_optional_float(self.digest_checked_at)
         self.should_share_qq = _safe_optional_bool(self.should_share_qq)
         self.worth_companion_memory = _safe_optional_bool(self.worth_companion_memory)
-        self.is_sponsored = bool(self.is_sponsored or self.is_pure_ad)
+        self.is_pure_ad = _safe_bool(self.is_pure_ad, False)
+        self.is_sponsored = _safe_bool(self.is_sponsored, False) or self.is_pure_ad
         self.sponsored_ratio = _safe_optional_ratio(self.sponsored_ratio)
+        self.cacheable = _safe_bool(self.cacheable, True)
         self.visual_observed = _safe_optional_bool(self.visual_observed)
 
     @property
@@ -2061,9 +2063,11 @@ DouyinMedia = VideoMedia
 def _safe_int(value: Any, default: int = 0) -> int:
     if value is None or isinstance(value, bool):
         return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -2090,9 +2094,12 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
     if value is None or isinstance(value, bool):
         return default
     try:
-        return float(value)
+        num = float(value)
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(num):
+        return default
+    return num
 
 
 def _safe_bool(value: Any, default: bool = False) -> bool:
@@ -2101,6 +2108,8 @@ def _safe_bool(value: Any, default: bool = False) -> bool:
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            return default
         return bool(value)
     text = str(value).strip().lower()
     if text in ("1", "true", "yes", "on"):
@@ -2116,6 +2125,8 @@ def _safe_optional_bool(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            return None
         return bool(value)
     text = str(value).strip().lower()
     if text in ("1", "true", "yes", "on"):
@@ -2207,13 +2218,8 @@ def _safe_stt_status(value: Any) -> str:
 
 
 def _safe_optional_score(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return None
-    if num != num:  # NaN guard
+    num = _safe_optional_float(value)
+    if num is None:
         return None
     return round(max(1.0, min(10.0, num)), 2)
 
@@ -2225,12 +2231,23 @@ def _safe_optional_float(value: Any) -> float | None:
         num = float(value)
     except (TypeError, ValueError):
         return None
-    if num != num or num in (float("inf"), float("-inf")):
+    if not math.isfinite(num):
         return None
     return num
 
 
 def _safe_optional_ratio(value: Any) -> float | None:
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw.endswith("%"):
+            value = raw[:-1].strip()
+            num = _safe_optional_float(value)
+            if num is None:
+                return None
+            num = num / 100.0
+            return round(max(0.0, min(1.0, num)), 4)
     num = _safe_optional_float(value)
     if num is None:
         return None

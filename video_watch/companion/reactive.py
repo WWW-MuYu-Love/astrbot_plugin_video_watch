@@ -6,6 +6,7 @@ import asyncio
 import base64
 import inspect
 import json
+import math
 import os
 import re
 import time
@@ -98,6 +99,24 @@ def is_reactive_watch_source(source_channel: str | None) -> bool:
         if src == base or src.startswith(f"{base}:"):
             return True
     return False
+
+
+def neutralize_reactive_sponsored_result(result: WatchResult) -> WatchResult:
+    """Return a new `WatchResult` with `is_pure_ad` downgraded to neutral `is_sponsored=True`.
+
+    Never mutates the input `WatchResult` or its `VideoDigest` in place (immutability safe).
+    """
+    digest = getattr(result, "digest", None)
+    if digest is None or not getattr(digest, "is_pure_ad", False):
+        return result
+    return replace(
+        result,
+        digest=replace(
+            digest,
+            is_sponsored=True,
+            is_pure_ad=False,
+        ),
+    )
 
 
 def is_quota_exempt_source(source_channel: str | None) -> bool:
@@ -1162,9 +1181,15 @@ def build_reactive_override_block(
             lines.append("标签：" + " ".join(f"#{t.lstrip('#')}" for t in digest.tags[:8]))
         if getattr(digest, "is_sponsored", False) and not getattr(digest, "is_pure_ad", False):
             ratio = getattr(digest, "sponsored_ratio", None)
-            if isinstance(ratio, (int, float)) and ratio > 0:
+            if (
+                not isinstance(ratio, bool)
+                and isinstance(ratio, (int, float))
+                and math.isfinite(float(ratio))
+                and float(ratio) > 0
+            ):
+                pct = max(1, min(100, int(round(float(ratio) * 100))))
                 lines.append(
-                    f"商业/推广标记：包含推广或恰饭内容（约 {int(round(float(ratio) * 100))}%）"
+                    f"商业/推广标记：包含推广或恰饭内容（约 {pct}%）"
                 )
             else:
                 lines.append("商业/推广标记：包含推广或恰饭内容")
@@ -3083,11 +3108,13 @@ class VideoWatchService:
                                     limit=self.reactive_config.max_chat_keyframes,
                                 )
                                 results.append(
-                                    WatchResult(
-                                        digest=cached,
-                                        thumb_paths=thumbs,
-                                        from_cache=True,
-                                        ref=ref,
+                                    neutralize_reactive_sponsored_result(
+                                        WatchResult(
+                                            digest=cached,
+                                            thumb_paths=thumbs,
+                                            from_cache=True,
+                                            ref=ref,
+                                        )
                                     )
                                 )
                                 continue
@@ -3118,15 +3145,7 @@ class VideoWatchService:
                         seen_resolved_keys.add(resolved_key)
                         # Reactive watches NEVER reject a user-shared video for `is_pure_ad`
                         # and NEVER fabricate a "点开没看成" failure for the LLM.
-                        if watch_res.digest.is_pure_ad:
-                            watch_res = replace(
-                                watch_res,
-                                digest=replace(
-                                    watch_res.digest,
-                                    is_sponsored=True,
-                                    is_pure_ad=False,
-                                ),
-                            )
+                        watch_res = neutralize_reactive_sponsored_result(watch_res)
                         results.append(watch_res)
                     except asyncio.TimeoutError:
                         logger.warning(
